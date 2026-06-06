@@ -304,49 +304,97 @@ def _bfill(df_or_series):
 # ─────────────────────────────────────────────
 def fetch_historical(log_fn=None) -> pd.DataFrame:
     import pytz
-    end_date = pd.Timestamp.now(tz=pytz.timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
+
+    ist = pytz.timezone("Asia/Kolkata")
+
+    # Open-Meteo historical archive can lag, so avoid requesting today.
+    end_date = (
+        pd.Timestamp.now(tz=ist).normalize() - pd.Timedelta(days=1)
+    ).strftime("%Y-%m-%d")
+
     if log_fn:
         log_fn(f"📡 Fetching historical data up to {end_date} …")
+
     url = "https://archive-api.open-meteo.com/v1/archive"
     params = {
-        "latitude": LAT, "longitude": LON,
-        "start_date": START_DATE, "end_date": end_date,
+        "latitude": LAT,
+        "longitude": LON,
+        "start_date": START_DATE,
+        "end_date": end_date,
         "daily": [
-            "temperature_2m_max", "temperature_2m_min", "temperature_2m_mean",
-            "apparent_temperature_max", "apparent_temperature_min",
-            "precipitation_sum", "precipitation_hours", "precipitation_probability_max",
-            "windspeed_10m_max", "windgusts_10m_max",
-            "shortwave_radiation_sum", "et0_fao_evapotranspiration",
-            "sunrise", "sunset",
+            "temperature_2m_max",
+            "temperature_2m_min",
+            "temperature_2m_mean",
+            "apparent_temperature_max",
+            "apparent_temperature_min",
+            "precipitation_sum",
+            "precipitation_hours",
+            "wind_speed_10m_max",
+            "wind_gusts_10m_max",
+            "shortwave_radiation_sum",
+            "et0_fao_evapotranspiration",
+            "sunrise",
+            "sunset",
         ],
         "timezone": TIMEZONE,
     }
+
     r = requests.get(url, params=params, timeout=90)
-    r.raise_for_status()
+
+    if r.status_code != 200:
+        raise RuntimeError(
+            f"Open-Meteo archive error {r.status_code}: {r.text}"
+        )
+
     data = r.json().get("daily", {})
+    if not data:
+        raise ValueError("Open-Meteo archive returned no daily data.")
+
     df = pd.DataFrame(data)
+
     df["date"] = pd.to_datetime(df["time"])
     df.set_index("date", inplace=True)
     df.drop(columns=["time"], inplace=True, errors="ignore")
 
-    if "sunrise" in df.columns and "sunset" in df.columns:
-        df["sunrise_dt"] = pd.to_datetime(df["sunrise"])
-        df["sunset_dt"]  = pd.to_datetime(df["sunset"])
-        df["day_length_h"] = (df["sunset_dt"] - df["sunrise_dt"]).dt.total_seconds() / 3600
-        df.drop(columns=["sunrise", "sunset", "sunrise_dt", "sunset_dt"], inplace=True)
+    # Open-Meteo uses the newer names. Rename to your app's existing column names.
+    df.rename(
+        columns={
+            "wind_speed_10m_max": "windspeed_10m_max",
+            "wind_gusts_10m_max": "windgusts_10m_max",
+        },
+        inplace=True,
+    )
 
+    # Compute day length
+    if "sunrise" in df.columns and "sunset" in df.columns:
+        df["sunrise_dt"] = pd.to_datetime(df["sunrise"], errors="coerce")
+        df["sunset_dt"] = pd.to_datetime(df["sunset"], errors="coerce")
+
+        df["day_length_h"] = (
+            df["sunset_dt"] - df["sunrise_dt"]
+        ).dt.total_seconds() / 3600
+
+        df.drop(
+            columns=["sunrise", "sunset", "sunrise_dt", "sunset_dt"],
+            inplace=True,
+            errors="ignore",
+        )
+
+    # Ensure all EXOG_COLS are present and numeric
     for col in EXOG_COLS:
         if col not in df.columns:
             df[col] = np.nan
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = _ffill(df)
-    df = _bfill(df)
+    df = df.ffill().bfill()
 
     if log_fn:
-        log_fn(f"✅ {len(df)} days loaded ({df.index[0].date()} → {df.index[-1].date()})")
-    return df
+        log_fn(
+            f"✅ {len(df)} days loaded "
+            f"({df.index[0].date()} → {df.index[-1].date()})"
+        )
 
+    return df
 
 def fetch_future(log_fn=None) -> pd.DataFrame:
     if log_fn:
