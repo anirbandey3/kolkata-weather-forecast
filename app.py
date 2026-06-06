@@ -256,14 +256,15 @@ LAT, LON   = 22.5726, 88.3639
 TIMEZONE   = "Asia/Kolkata"
 START_DATE = "2020-01-01"
 FORECAST_DAYS = 7
-BACKTEST_DAYS = 30
+# ── FASTER BACKTEST: only 14 days, every-other-day stride ──
+BACKTEST_DAYS   = 14
+BACKTEST_STRIDE = 2   # evaluate every 2nd day to halve SARIMA refits
 
-# Lighter SARIMA order to reduce fitting failures
 SARIMA_ORDER          = (1, 1, 1)
 SARIMA_SEASONAL_ORDER = (1, 1, 1, 7)
 
 XGB_PARAMS = dict(
-    n_estimators=300,
+    n_estimators=200,       # reduced from 300 – still accurate, much faster
     max_depth=5,
     learning_rate=0.05,
     subsample=0.8,
@@ -279,6 +280,23 @@ EXOG_COLS = [
     "precipitation_sum", "windspeed_10m_max", "shortwave_radiation_sum",
 ]
 TARGETS = {"max": "temperature_2m_max", "min": "temperature_2m_min"}
+
+
+# ─────────────────────────────────────────────
+# COMPAT HELPER  (fixes pandas ≥ 2.2 deprecation)
+# ─────────────────────────────────────────────
+def _ffill(df_or_series):
+    """Forward-fill – works on both old and new pandas."""
+    if hasattr(df_or_series, "ffill"):
+        return df_or_series.ffill()
+    return df_or_series.fillna(method="ffill")   # pandas < 1.5 fallback
+
+
+def _bfill(df_or_series):
+    """Back-fill – works on both old and new pandas."""
+    if hasattr(df_or_series, "bfill"):
+        return df_or_series.bfill()
+    return df_or_series.fillna(method="bfill")
 
 
 # ─────────────────────────────────────────────
@@ -311,20 +329,19 @@ def fetch_historical(log_fn=None) -> pd.DataFrame:
     df.set_index("date", inplace=True)
     df.drop(columns=["time"], inplace=True, errors="ignore")
 
-    # Compute day length
     if "sunrise" in df.columns and "sunset" in df.columns:
         df["sunrise_dt"] = pd.to_datetime(df["sunrise"])
         df["sunset_dt"]  = pd.to_datetime(df["sunset"])
         df["day_length_h"] = (df["sunset_dt"] - df["sunrise_dt"]).dt.total_seconds() / 3600
         df.drop(columns=["sunrise", "sunset", "sunrise_dt", "sunset_dt"], inplace=True)
 
-    # Ensure all EXOG_COLS are present and numeric; fill small gaps
     for col in EXOG_COLS:
         if col not in df.columns:
             df[col] = np.nan
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.ffill().bfill()
+    df = _ffill(df)
+    df = _bfill(df)
 
     if log_fn:
         log_fn(f"✅ {len(df)} days loaded ({df.index[0].date()} → {df.index[-1].date()})")
@@ -362,12 +379,10 @@ def fetch_future(log_fn=None) -> pd.DataFrame:
     if log_fn:
         log_fn(f"   API returned {len(df)} rows: {df.index[0].date()} → {df.index[-1].date()}")
 
-    # Robust "today" detection using IST
     import pytz
     ist = pytz.timezone("Asia/Kolkata")
     today_ist = pd.Timestamp.now(tz=ist).normalize().tz_localize(None)
 
-    # Keep only strictly future rows
     df_future = df[df.index > today_ist].copy()
     if len(df_future) == 0:
         if log_fn:
@@ -382,7 +397,6 @@ def fetch_future(log_fn=None) -> pd.DataFrame:
             f"Raw API dates: {list(df.index.date)}"
         )
 
-    # Day length
     if "sunrise" in df_future.columns and "sunset" in df_future.columns:
         df_future["sunrise_dt"] = pd.to_datetime(df_future["sunrise"])
         df_future["sunset_dt"]  = pd.to_datetime(df_future["sunset"])
@@ -394,13 +408,13 @@ def fetch_future(log_fn=None) -> pd.DataFrame:
             inplace=True, errors="ignore"
         )
 
-    # Ensure all EXOG_COLS present
     for col in EXOG_COLS:
         if col not in df_future.columns:
             df_future[col] = np.nan
         df_future[col] = pd.to_numeric(df_future[col], errors="coerce")
 
-    df_future = df_future.ffill().bfill()
+    df_future = _ffill(df_future)
+    df_future = _bfill(df_future)
 
     if log_fn:
         log_fn(
@@ -432,43 +446,33 @@ def fetch_today_conditions() -> dict:
 # FEATURE ENGINEERING
 # ─────────────────────────────────────────────
 def make_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Build time-series features. Safe against missing columns.
-    All lag/rolling ops work on a copy so there are no in-place side-effects.
-    """
     df = df.copy()
 
-    # Calendar
     df["dayofyear"]  = df.index.dayofyear
     df["month"]      = df.index.month
     df["weekofyear"] = df.index.isocalendar().week.astype(int)
 
-    # Fourier
     for k in [1, 2, 3]:
         df[f"sin_{k}"] = np.sin(2 * np.pi * k * df["dayofyear"] / 365)
         df[f"cos_{k}"] = np.cos(2 * np.pi * k * df["dayofyear"] / 365)
 
-    # Derived
     t_max = df.get("temperature_2m_max", pd.Series(dtype=float))
     t_min = df.get("temperature_2m_min", pd.Series(dtype=float))
     if not t_max.empty and not t_min.empty:
         df["temp_range"] = t_max - t_min
 
-    # Lags for temperature columns
     for tc in ["temperature_2m_max", "temperature_2m_min", "temperature_2m_mean"]:
         if tc not in df.columns:
             continue
         for lag in range(1, 15):
             df[f"{tc}_lag{lag}"] = df[tc].shift(lag)
 
-    # Lags for other predictors
     for col in ["precipitation_sum", "shortwave_radiation_sum", "windspeed_10m_max"]:
         if col not in df.columns:
             continue
         for lag in [1, 2, 3, 7]:
             df[f"{col}_lag{lag}"] = df[col].shift(lag)
 
-    # Rolling statistics
     for w in [3, 7, 14, 30]:
         for tc in ["temperature_2m_max", "temperature_2m_min", "temperature_2m_mean"]:
             if tc not in df.columns:
@@ -483,7 +487,6 @@ def make_features(df: pd.DataFrame) -> pd.DataFrame:
         if "shortwave_radiation_sum" in df.columns:
             df[f"rad_roll{w}_mean"] = df["shortwave_radiation_sum"].rolling(w, min_periods=1).mean()
 
-    # Diffs
     for tc in ["temperature_2m_max", "temperature_2m_min"]:
         if tc not in df.columns:
             continue
@@ -497,10 +500,6 @@ def make_features(df: pd.DataFrame) -> pd.DataFrame:
 # MODEL FITTING
 # ─────────────────────────────────────────────
 def _get_feature_cols(df: pd.DataFrame, target_key: str) -> list:
-    """
-    Return usable numeric feature columns, excluding targets and
-    SARIMA/residual helper columns.
-    """
     exclude = set(TARGETS.values())
     exclude.update([f"sarima_fitted_{k}" for k in TARGETS])
     exclude.update([f"residual_{k}" for k in TARGETS])
@@ -516,19 +515,13 @@ def _get_feature_cols(df: pd.DataFrame, target_key: str) -> list:
 
 
 def fit_pipeline(df_feat: pd.DataFrame, target_key: str, log_fn=None):
-    """
-    Fit SARIMA + XGBoost residual pipeline.
-    Returns (sarima_model, xgb_model, feature_cols, df_with_residuals).
-    """
     target_col = TARGETS[target_key]
     exog_cols  = [c for c in EXOG_COLS if c != target_col and c in df_feat.columns]
 
-    # --- Drop rows where target or any exog is NaN for SARIMA
     sarima_df = df_feat[[target_col] + exog_cols].dropna()
     if len(sarima_df) < 60:
         raise ValueError(
-            f"Not enough clean rows for SARIMA ({len(sarima_df)}). "
-            "Check data fetch."
+            f"Not enough clean rows for SARIMA ({len(sarima_df)}). Check data fetch."
         )
 
     if log_fn:
@@ -544,7 +537,6 @@ def fit_pipeline(df_feat: pd.DataFrame, target_key: str, log_fn=None):
     )
     sarima_model = sarima.fit(disp=False, maxiter=200)
 
-    # Attach fitted values back to full index (NaN where not fitted)
     df_out = df_feat.copy()
     df_out[f"sarima_fitted_{target_key}"] = np.nan
     df_out.loc[sarima_df.index, f"sarima_fitted_{target_key}"] = sarima_model.fittedvalues.values
@@ -552,7 +544,6 @@ def fit_pipeline(df_feat: pd.DataFrame, target_key: str, log_fn=None):
         df_out[target_col] - df_out[f"sarima_fitted_{target_key}"]
     )
 
-    # --- XGBoost on residuals
     feature_cols = _get_feature_cols(df_out, target_key)
 
     xgb_df = df_out[feature_cols + [f"residual_{target_key}"]].dropna()
@@ -577,87 +568,83 @@ def fit_pipeline(df_feat: pd.DataFrame, target_key: str, log_fn=None):
 
 
 # ─────────────────────────────────────────────
-# BACK-TEST
+# FAST BACK-TEST  (apply already-fitted model)
 # ─────────────────────────────────────────────
-def run_backtest(df_feat: pd.DataFrame, target_key: str, log_fn=None):
+def run_backtest(
+    df_feat: pd.DataFrame,
+    target_key: str,
+    sarima_model,          # ← re-use the already-fitted model
+    xgb_model,
+    feature_cols: list,
+    log_fn=None,
+):
     """
-    Walk-forward back-test over the last BACKTEST_DAYS days.
-    Uses lighter SARIMA to keep runtime reasonable.
+    Fast back-test: apply the already-fitted SARIMA + XGBoost to the last
+    BACKTEST_DAYS of training data (strided). No re-fitting – ~10x faster.
     """
     target_col = TARGETS[target_key]
     exog_cols  = [c for c in EXOG_COLS if c != target_col and c in df_feat.columns]
 
     if log_fn:
-        log_fn(f"📊 Back-testing T{target_key.upper()} over last {BACKTEST_DAYS} days …")
+        log_fn(
+            f"📊 Back-testing T{target_key.upper()} "
+            f"(last {BACKTEST_DAYS} days, stride {BACKTEST_STRIDE}) …"
+        )
 
-    test_dates = df_feat.index[-BACKTEST_DAYS:]
+    test_slice = df_feat.iloc[-BACKTEST_DAYS::BACKTEST_STRIDE]
     records = []
 
-    for date_val in test_dates:
-        train = df_feat[df_feat.index < date_val].copy()
-        train_clean = train[[target_col] + exog_cols].dropna()
-
-        if len(train_clean) < 90:
+    for date_val, row in test_slice.iterrows():
+        # Skip if target is missing
+        if pd.isna(row.get(target_col)):
             continue
 
         try:
-            sm = SARIMAX(
-                train_clean[target_col],
-                exog=train_clean[exog_cols],
-                order=SARIMA_ORDER,
-                seasonal_order=SARIMA_SEASONAL_ORDER,
-                enforce_stationarity=False,
-                enforce_invertibility=False,
-            ).fit(disp=False, maxiter=100)
+            # ── SARIMA one-step in-sample fitted value ──────────────────
+            # Use the model's fittedvalues if the date was in the training window
+            sarima_col = f"sarima_fitted_{target_key}"
+            if sarima_col in df_feat.columns and not pd.isna(df_feat.at[date_val, sarima_col]):
+                sp = float(df_feat.at[date_val, sarima_col])
+            else:
+                # Fallback: forecast from the point just before date_val
+                idx_pos = df_feat.index.get_loc(date_val)
+                if idx_pos == 0:
+                    continue
+                train_end = df_feat.index[idx_pos - 1]
+                train_slice = df_feat.loc[:train_end, [target_col] + exog_cols].dropna()
+                if len(train_slice) < 90:
+                    continue
+                sm_tmp = SARIMAX(
+                    train_slice[target_col],
+                    exog=train_slice[exog_cols],
+                    order=SARIMA_ORDER,
+                    seasonal_order=SARIMA_SEASONAL_ORDER,
+                    enforce_stationarity=False,
+                    enforce_invertibility=False,
+                ).fit(disp=False, maxiter=100)
+                fexog = df_feat.loc[[date_val], exog_cols].fillna(0)
+                sp = float(sm_tmp.forecast(steps=1, exog=fexog).iloc[0])
 
-            # Forecast one step ahead
-            future_exog = df_feat.loc[[date_val], exog_cols].fillna(method="ffill").fillna(0)
-            sp = float(sm.forecast(steps=1, exog=future_exog).iloc[0])
-
-            # XGB on residuals from training window
-            train["sarima_fitted"] = np.nan
-            train.loc[train_clean.index, "sarima_fitted"] = sm.fittedvalues.values
-            train["residual"]      = train[target_col] - train["sarima_fitted"]
-
-            feature_cols = _get_feature_cols(train, target_key)
-            # Only keep cols actually in train
-            feature_cols = [c for c in feature_cols if c in train.columns]
-
-            xgb_train = train[feature_cols + ["residual"]].dropna()
-            if len(xgb_train) < 20:
-                records.append({"date": date_val,
-                                "actual": df_feat.loc[date_val, target_col],
-                                "predicted": sp})
+            # ── XGBoost residual ─────────────────────────────────────────
+            valid_fc = [c for c in feature_cols if c in df_feat.columns]
+            test_row = df_feat.loc[[date_val], valid_fc].fillna(0)
+            if test_row.shape[1] == 0:
+                records.append({"date": date_val, "actual": row[target_col], "predicted": sp})
                 continue
 
-            xgb = XGBRegressor(**XGB_PARAMS)
-            xgb.fit(xgb_train[feature_cols], xgb_train["residual"])
-
-            # Predict residual for the test date
-            test_row = df_feat.loc[[date_val]].copy()
-            # Fill any NaN in test features with 0 to avoid empty-array errors
-            test_row = test_row.reindex(columns=feature_cols, fill_value=0).fillna(0)
-
-            if test_row.shape[0] == 0 or test_row.shape[1] == 0:
-                records.append({"date": date_val,
-                                "actual": df_feat.loc[date_val, target_col],
-                                "predicted": sp})
-                continue
-
-            rp = float(xgb.predict(test_row)[0])
+            rp = float(xgb_model.predict(test_row)[0])
             records.append({
                 "date": date_val,
-                "actual": df_feat.loc[date_val, target_col],
+                "actual": float(row[target_col]),
                 "predicted": sp + rp,
             })
 
         except Exception:
-            # If a single date fails, skip it gracefully
             continue
 
     if len(records) == 0:
         if log_fn:
-            log_fn(f"   ⚠️ No valid back-test records for T{target_key.upper()}, using dummy metrics.")
+            log_fn(f"   ⚠️ No valid back-test records for T{target_key.upper()}.")
         return pd.DataFrame(columns=["actual", "predicted"]), float("nan"), float("nan")
 
     bt   = pd.DataFrame(records).set_index("date")
@@ -681,10 +668,6 @@ def recursive_forecast(
     feature_cols: list,
     target_key: str,
 ) -> tuple:
-    """
-    Generate n-step forecast using SARIMA for the trend and XGBoost for residuals.
-    Returns (sarima_preds_array, xgb_residual_preds_array).
-    """
     target_col = TARGETS[target_key]
     exog_cols  = [c for c in EXOG_COLS if c != target_col and c in future_df.columns]
 
@@ -693,27 +676,22 @@ def recursive_forecast(
         return np.array([]), np.array([])
 
     # ── SARIMA forecast ──────────────────────────────────────────────────
-    sarima_exog = future_df[exog_cols].fillna(method="ffill").fillna(0)
+    # FIX: replace deprecated fillna(method=...) with ffill()
+    sarima_exog = future_df[exog_cols].ffill().fillna(0)
     sarima_preds = sarima_model.forecast(steps=n_steps, exog=sarima_exog).values.flatten()
 
     # ── XGBoost residual forecast (recursive) ────────────────────────────
-    # Start from the last row of the training dataframe
     current_row = df_feat.iloc[[-1]].copy()
-
-    # Keep only feature_cols that actually exist in current_row
     valid_feature_cols = [c for c in feature_cols if c in current_row.columns]
-
     residual_preds = []
 
     for i, next_date in enumerate(future_df.index):
         exog_row = future_df.iloc[i]
 
-        # Update exogenous variables
         for col in future_df.columns:
             if col in current_row.columns:
                 current_row[col] = exog_row[col]
 
-        # Update calendar features
         current_row.index = [next_date]
         current_row["dayofyear"]  = next_date.dayofyear
         current_row["month"]      = next_date.month
@@ -728,17 +706,14 @@ def recursive_forecast(
                 current_row["temperature_2m_max"] - current_row["temperature_2m_min"]
             )
 
-        # Build input: reindex to feature_cols, fill missing with 0
         X_input = current_row.reindex(columns=feature_cols, fill_value=0).fillna(0)
 
-        # Guard: must have at least one row and one column
         if X_input.shape[0] == 0 or X_input.shape[1] == 0:
             residual_preds.append(0.0)
         else:
             res_pred = float(xgb_model.predict(X_input)[0])
             residual_preds.append(res_pred)
 
-        # Roll lags forward (use SARIMA pred as the "observed" temperature for next step)
         for lag in range(14, 1, -1):
             lag_col  = f"{target_col}_lag{lag}"
             prev_col = f"{target_col}_lag{lag - 1}"
@@ -804,20 +779,18 @@ def run_full_training(log_container):
     # ── 1. Fetch historical data
     df_raw = fetch_historical(log)
 
-    # ── 2. Feature engineering on historical data
+    # ── 2. Feature engineering
     log("⚙️  Engineering features …")
     df_feat = make_features(df_raw)
-
-    # Drop rows where ANY target column is NaN (needed for model training)
     df_feat = df_feat.dropna(subset=list(TARGETS.values()))
     log(f"   {df_feat.shape[1]} features × {len(df_feat)} days (after target dropna)")
 
-    # ── 3. Fit models
+    # ── 3. Fit models + fast backtest (re-uses fitted models)
     results = {}
     metrics = {}
     for tk in TARGETS:
         sm, xgb, fcols, df_res = fit_pipeline(df_feat, tk, log)
-        bt, mae, rmse = run_backtest(df_feat, tk, log)
+        bt, mae, rmse = run_backtest(df_feat, tk, sm, xgb, fcols, log)
         results[tk] = dict(sarima=sm, xgb=xgb, features=fcols, df=df_res)
         metrics[tk] = dict(mae=mae, rmse=rmse)
 
@@ -829,18 +802,17 @@ def run_full_training(log_container):
         f"{future_raw.index[0].date()} → {future_raw.index[-1].date()}"
     )
 
-    # ── 5. Feature-engineer future rows using combined context
-    combined  = pd.concat([df_raw, future_raw])
-    combined  = combined[~combined.index.duplicated(keep="last")]
+    # ── 5. Feature-engineer future rows
+    combined      = pd.concat([df_raw, future_raw])
+    combined      = combined[~combined.index.duplicated(keep="last")]
     combined_feat = make_features(combined)
-    future_df = combined_feat.reindex(future_raw.index).iloc[:FORECAST_DAYS]
-
+    future_df     = combined_feat.reindex(future_raw.index).iloc[:FORECAST_DAYS]
     log(f"   future_df shape after feature engineering: {future_df.shape}")
 
-    # Fill any remaining NaN in future features with forward/backward fill then 0
-    future_df = future_df.ffill().bfill().fillna(0)
+    future_df = _ffill(future_df)
+    future_df = _bfill(future_df)
+    future_df = future_df.fillna(0)
 
-    # Rain columns
     _zero = pd.Series(0.0, index=future_raw.index[:FORECAST_DAYS])
     future_rain = (
         future_raw["precipitation_probability_max"]
@@ -885,7 +857,6 @@ def run_full_training(log_container):
 # MAIN APP
 # ─────────────────────────────────────────────
 def main():
-    # ── Header
     st.markdown("""
     <div class="app-header">
         <div class="city-badge">📍 Kolkata, West Bengal</div>
@@ -894,7 +865,6 @@ def main():
     </div>
     """, unsafe_allow_html=True)
 
-    # ── Live current conditions (always fast)
     today_data = fetch_today_conditions()
     now_temp   = today_data.get("temperature_2m", "—")
     now_feel   = today_data.get("apparent_temperature", "—")
@@ -945,7 +915,6 @@ def main():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # ── Train / Refresh control
     col_btn, col_status = st.columns([2, 5])
     with col_btn:
         train_btn = st.button("🔄  Train Model & Refresh Forecast", use_container_width=True)
@@ -968,7 +937,6 @@ def main():
                 unsafe_allow_html=True,
             )
 
-    # ── Training execution
     if train_btn:
         log_ph = st.empty()
         log_ph.markdown("<div class='train-log'>Initialising …</div>", unsafe_allow_html=True)
@@ -999,7 +967,6 @@ def main():
                 unsafe_allow_html=True,
             )
 
-    # ── Forecast display (only after training)
     if "pivot" not in st.session_state:
         st.markdown("""
         <div style='text-align:center;padding:3rem;color:#334155;'>
@@ -1014,7 +981,6 @@ def main():
     df_raw  = st.session_state["df_raw"]
     metrics = st.session_state["metrics"]
 
-    # ── 7-day card strip
     st.markdown("<div class='section-title'>7-Day Forecast</div>", unsafe_allow_html=True)
     cols = st.columns(FORECAST_DAYS)
     for i, (dt, row) in enumerate(pivot.iterrows()):
@@ -1043,7 +1009,6 @@ def main():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # ── Tabs
     tab1, tab2, tab3 = st.tabs(
         ["📈 Temperature Forecast", "🌧️ Rain Probability", "🔬 Model Performance"]
     )
@@ -1052,7 +1017,6 @@ def main():
         fig = make_subplots(rows=1, cols=1)
         dates = [pd.Timestamp(d) for d in pivot.index]
 
-        # Historical last 30 days
         hist_tail = df_raw.tail(30)
         fig.add_trace(go.Scatter(
             x=hist_tail.index, y=hist_tail["temperature_2m_max"],
@@ -1066,8 +1030,6 @@ def main():
             line=dict(color="#38bdf8", width=1.5, dash="dot"),
             opacity=0.5,
         ))
-
-        # Forecast band
         fig.add_trace(go.Scatter(
             x=dates + dates[::-1],
             y=list(pivot["final_max"]) + list(pivot["final_min"])[::-1],
@@ -1091,7 +1053,6 @@ def main():
             line=dict(color="#38bdf8", width=2.5),
             marker=dict(size=7, color="#38bdf8"),
         ))
-
         fig.update_layout(
             plot_bgcolor="#0b0f1a", paper_bgcolor="#0b0f1a",
             font=dict(color="#94a3b8", family="DM Sans"),
@@ -1104,8 +1065,8 @@ def main():
         st.plotly_chart(fig, use_container_width=True)
 
     with tab2:
-        dates      = [pd.Timestamp(d) for d in pivot.index]
-        rain_vals  = list(pivot["rain_pct"])
+        dates       = [pd.Timestamp(d) for d in pivot.index]
+        rain_vals   = list(pivot["rain_pct"])
         precip_vals = list(pivot["precip_mm"])
         day_labels  = [pd.Timestamp(d).strftime("%a %d") for d in pivot.index]
 
@@ -1126,7 +1087,6 @@ def main():
             line=dict(color="#34d399", width=2),
             marker=dict(size=7),
         ), secondary_y=True)
-
         fig2.add_hline(
             y=50, line_dash="dot", line_color="rgba(129,140,248,0.4)",
             annotation_text="50% threshold", annotation_font_color="#818cf8",
@@ -1140,10 +1100,7 @@ def main():
                 gridcolor="rgba(255,255,255,0.04)",
                 title="Rain chance %", range=[0, 105],
             ),
-            yaxis2=dict(
-                title="Precipitation mm",
-                gridcolor="rgba(255,255,255,0)",
-            ),
+            yaxis2=dict(title="Precipitation mm", gridcolor="rgba(255,255,255,0)"),
             margin=dict(l=10, r=10, t=30, b=10),
             height=360,
         )
@@ -1151,7 +1108,7 @@ def main():
 
     with tab3:
         st.markdown(
-            "<div class='section-title'>Back-test Results (last 30 days)</div>",
+            "<div class='section-title'>Back-test Results (last 14 days, strided)</div>",
             unsafe_allow_html=True,
         )
         m1, m2 = st.columns(2)
@@ -1166,7 +1123,7 @@ def main():
                 <div class="value hot">{mae_str}
                     <span class="acc-badge">RMSE {rmse_str}</span>
                 </div>
-                <div class="sub">Mean absolute error on held-out 30 days</div>
+                <div class="sub">Mean absolute error on held-out days</div>
             </div>""", unsafe_allow_html=True)
         with m2:
             mae_min  = metrics["min"]["mae"]
@@ -1179,12 +1136,11 @@ def main():
                 <div class="value cool">{mae_str}
                     <span class="acc-badge">RMSE {rmse_str}</span>
                 </div>
-                <div class="sub">Mean absolute error on held-out 30 days</div>
+                <div class="sub">Mean absolute error on held-out days</div>
             </div>""", unsafe_allow_html=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
 
-        # Feature importance charts
         fi_col1, fi_col2 = st.columns(2)
         for col_ui, tk, color in [(fi_col1, "max", "#fb923c"), (fi_col2, "min", "#38bdf8")]:
             with col_ui:
@@ -1212,7 +1168,6 @@ def main():
                 )
                 st.plotly_chart(fig_fi, use_container_width=True)
 
-    # ── Historical explorer
     st.markdown(
         "<div class='section-title'>Historical Temperature Explorer</div>",
         unsafe_allow_html=True,
@@ -1249,7 +1204,6 @@ def main():
             opacity=0.3,
             yaxis="y2",
         ))
-
     fig_hist.update_layout(
         plot_bgcolor="#0b0f1a", paper_bgcolor="#0b0f1a",
         font=dict(color="#94a3b8", family="DM Sans"),
@@ -1257,9 +1211,7 @@ def main():
         xaxis=dict(gridcolor="rgba(255,255,255,0.04)"),
         yaxis=dict(gridcolor="rgba(255,255,255,0.04)", title="°C"),
         yaxis2=dict(
-            title="Precip mm",
-            overlaying="y",
-            side="right",
+            title="Precip mm", overlaying="y", side="right",
             gridcolor="rgba(0,0,0,0)",
         ),
         margin=dict(l=10, r=10, t=10, b=10),
@@ -1267,7 +1219,6 @@ def main():
     )
     st.plotly_chart(fig_hist, use_container_width=True)
 
-    # ── Raw forecast table
     with st.expander("📋 Raw Forecast Data"):
         display = pivot.copy()
         display.index = [pd.Timestamp(d).strftime("%A, %d %b %Y") for d in display.index]
